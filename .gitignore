@@ -11,3 +11,6 @@ obj/
 
 # runtime database, created by the server on first run
 kivi.db
+
+# personal interview-prep notes
+prep/
