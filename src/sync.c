@@ -1,158 +1,59 @@
-#include "../include/sync.h"
-#include "../include/log.h"
-#include "../include/connect.h"
+#include "sync.h"
+#include "database.h"
+#include "log.h"
+
 #include <stdio.h>
-#include <unistd.h>
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
-#include <syslog.h>
 
-#define RESPONSE_BUFFER_SIZE 256
+#define PENDING_BATCH 64
 
+/* "SYNC_SET " + key + " " + version (at most 19 digits) + " " + value must fit in one line. */
+_Static_assert(9 + MAX_KEY_LEN + 1 + 19 + 1 + MAX_VALUE_LEN <= MAX_LINE_LEN, "sync line can be too long");
 
-SyncResponse sync_set(const char* key, const char* value) {
-
-    char command[512];
-
-    snprintf(command, sizeof(command), "SYNC_SET %s %s\r\n", key, value);
-    log_message("Running command %s\n", command);
-    log_message("Running command %s\n", command);
-
-    SyncResponse response;
-    response.sync_success = 0;
-    response.sync_failures = 0;
-
-    // loop through socket fds from connect.h
-    for(int idx = 0; idx < MAX_NODES; idx++) {
-        PeerConnection peer_connection = peer_socket_connections[idx];
-
-        if(peer_connection.peer_socket_fd == 0) {
-            // socket not created or socket conn dropped
-            syslog(LOG_INFO, "Skipping fd %d\n", peer_connection.peer_socket_fd);
-            continue;
-        }
-
-        // send this command
-        if(send(peer_connection.peer_socket_fd, command, strlen(command), 0) < 0) {
-            perror("Sync send failed\n");
-            response.sync_failures++;
-            continue;
-        }
-
-        // read response
-        char buffer[RESPONSE_BUFFER_SIZE];
-        ssize_t bytes_received = recv(peer_connection.peer_socket_fd, buffer, sizeof(buffer) - 1, 0);
-        if (bytes_received > 0) {
-            // null terminate response
-            buffer[bytes_received] = '\0';
-            response.sync_success++;
-        } else {
-            perror("Receive failed\n");
-            syslog(LOG_INFO, "Receive failed from IP: %s\n", peer_connection.peer_ip_addr);
-            response.sync_failures++;
-        }
-
-    }
-
-    return response;
-    
+static bool format_sync(char *line, size_t cap, const char *key, int64_t ver, bool deleted,
+                        const char *value) {
+  int n = deleted ? snprintf(line, cap, "SYNC_DELETE %s %lld\r\n", key, (long long)ver)
+                  : snprintf(line, cap, "SYNC_SET %s %lld %s\r\n", key, (long long)ver, value);
+  return n > 0 && (size_t)n < cap; /* never truncate: a cut value would replicate the wrong data */
 }
 
-SyncResponse sync_update(const char* key, const char* value) {
-
-    char command[512];
-
-    snprintf(command, sizeof(command), "SYNC_UPDATE %s %s\r\n", key, value);
-    log_message("Running command %s\n", command);
-    log_message("Running command %s\n", command);
-
-    SyncResponse response;
-    response.sync_success = 0;
-    response.sync_failures = 0;
-
-    // loop through socket fds from connect.h
-    for(int idx = 0; idx < MAX_NODES; idx++) {
-        PeerConnection peer_connection = peer_socket_connections[idx];
-
-        if(peer_connection.peer_socket_fd == 0) {
-            // socket not created or socket conn dropped
-            syslog(LOG_INFO, "Skipping fd %d\n", peer_connection.peer_socket_fd);
-            continue;
-        }
-
-        // send this command
-        if(send(peer_connection.peer_socket_fd, command, strlen(command), 0) < 0) {
-            perror("Sync update failed\n");
-            response.sync_failures++;
-            continue;
-        }
-
-        // read response
-        char buffer[RESPONSE_BUFFER_SIZE];
-        ssize_t bytes_received = recv(peer_connection.peer_socket_fd, buffer, sizeof(buffer) - 1, 0);
-        if (bytes_received > 0) {
-            // null terminate response
-            buffer[bytes_received] = '\0';
-            response.sync_success++;
-        } else {
-            perror("Receive failed\n");
-            syslog(LOG_INFO, "Receive failed from IP: %s\n", peer_connection.peer_ip_addr);
-            response.sync_failures++;
-        }
-
-    }
-
-    return response;
-    
+void sync_replicate(const char *key, int64_t ver, bool deleted, const char *value) {
+  char line[MAX_LINE_LEN + 3];
+  if (!format_sync(line, sizeof(line), key, ver, deleted, value)) {
+    log_message("Write to %s is too long to replicate\n", key);
+    return;
+  }
+  for (int i = 0; i < peer_count(); i++) {
+    if (atomic_load(&server_stopping)) return; /* still pending; sent after restart */
+    Peer *p = peer_at(i);
+    if (peer_request(p, line, true)) db_pending_done(p->addr.addr, key, ver);
+  }
 }
 
-SyncResponse sync_delete(const char* key) {
+bool sync_send_pending(Peer *p) {
+  char keys[PENDING_BATCH][MAX_KEY_LEN + 1];
+  char line[MAX_LINE_LEN + 3];
+  Record rec;
 
-    char command[512];
+  for (;;) {
+    int n = db_pending_keys(p->addr.addr, keys, PENDING_BATCH);
+    if (n < 0) return false;
+    if (n == 0) return true;
 
-    snprintf(command, sizeof(command), "SYNC_DELETE %s\r\n", key);
-    log_message("Running command %s\n", command);
-    log_message("Running command %s\n", command);
-
-    SyncResponse response;
-    response.sync_success = 0;
-    response.sync_failures = 0;
-
-    // loop through socket fds from connect.h
-    for(int idx = 0; idx < MAX_NODES; idx++) {
-        PeerConnection peer_connection = peer_socket_connections[idx];
-
-        if(peer_connection.peer_socket_fd == 0) {
-            // socket not created or socket conn dropped
-            syslog(LOG_INFO, "Skipping fd %d\n", peer_connection.peer_socket_fd);
-            continue;
-        }
-
-        // send this command
-        if(send(peer_connection.peer_socket_fd, command, strlen(command), 0) < 0) {
-            perror("Sync send failed\n");
-            response.sync_failures++;
-            continue;
-        }
-
-        // read response
-        char buffer[RESPONSE_BUFFER_SIZE];
-        ssize_t bytes_received = recv(peer_connection.peer_socket_fd, buffer, sizeof(buffer) - 1, 0);
-        if (bytes_received > 0) {
-            // null terminate response
-            buffer[bytes_received] = '\0';
-            response.sync_success++;
-        } else {
-            perror("Receive failed\n");
-            syslog(LOG_INFO, "Receive failed from IP: %s\n", peer_connection.peer_ip_addr);
-            response.sync_failures++;
-        }
-
+    for (int i = 0; i < n; i++) {
+      if (atomic_load(&server_stopping)) return false;
+      StoreResult r = db_get_record(keys[i], &rec);
+      if (r == STORE_ERROR) return false;
+      if (r == STORE_NOT_FOUND) { /* can't happen (rows are never removed), but don't retry forever */
+        db_pending_done(p->addr.addr, keys[i], INT64_MAX);
+        continue;
+      }
+      /* send the key's current state: it covers the pending write and anything after it */
+      if (!format_sync(line, sizeof(line), keys[i], rec.ver, rec.deleted, rec.value)) {
+        db_pending_done(p->addr.addr, keys[i], INT64_MAX);
+        continue;
+      }
+      if (!peer_request(p, line, false)) return false;
+      db_pending_done(p->addr.addr, keys[i], rec.ver);
     }
-
-    return response;
-    
+  }
 }

@@ -1,0 +1,4 @@
+# Only for the load-test analysis (tests/separate.ipynb, tests/segregate.py).
+# The server tests and tests/simulate_load.py need just the Python standard library.
+pandas
+notebook

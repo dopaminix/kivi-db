@@ -1,16 +1,21 @@
 bin/
 *.o
+*.d
 obj/
 
 # editor files
 .vscode/
 .venv/
+__pycache__/
 
 # OS files
 .DS_Store
 
-# runtime database, created by the server on first run
+# runtime database, created by the server on first run (plus SQLite's WAL files)
 kivi.db
+kivi.db-wal
+kivi.db-shm
 
 # personal interview-prep notes
 prep/
+prep.zip

@@ -1,214 +1,250 @@
-#include "../include/connect.h"
-#include "../include/log.h"
+#include "connect.h"
+#include "log.h"
+#include "sync.h"
+
 #include <arpa/inet.h>
-#include <netdb.h>
-#include <pthread.h>
+#include <errno.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
-// Global array for peer socket file descriptors
-int peer_sockets[MAX_NODES] = {0};
-PeerConnection peer_socket_connections[MAX_NODES] = {{0, 0}};
+#define PEER_TIMEOUT_S 2       /* connect, send and reply timeout on peer sockets */
+#define MAX_BACKOFF_S 30       /* reconnect delays: ~1, 2, 4, 8, 16, 30, 30, ... seconds */
+#define CHECK_INTERVAL_MS 1000 /* how often an idle connection is checked and pending writes resent */
 
-#define MAX_RETRIES 5
-#define BASE_BACKOFF_TIME 4 // 4 second
+static const Config *cfg;
+static Peer peers[MAX_NODES];
+static bool started[MAX_NODES];
+static int num_peers;
 
-// Mutex to protect shared resources (peer_sockets and peer_socket_connections)
-pthread_mutex_t connection_mutex = PTHREAD_MUTEX_INITIALIZER;
+int peer_count(void) { return num_peers; }
+Peer *peer_at(int i) { return &peers[i]; }
 
-typedef struct connection_config {
-  const Config *config;
-  int node_index;
-} ConnectionRetryConfig;
-
-// Function to get the IP address of the current node
-void get_self_ip(char *self_ip, size_t size) {
-  int sock;
-  struct sockaddr_in addr;
-  socklen_t addr_len = sizeof(addr);
-
-  // Create a temporary socket
-  sock = socket(AF_INET, SOCK_DGRAM, 0);
-  if (sock == -1) {
-    perror("Socket creation failed");
-    exit(EXIT_FAILURE);
+bool is_node_ip(const char *ip) {
+  for (int i = 0; i < cfg->num_nodes; i++) {
+    if (strcmp(cfg->nodes[i].ip, ip) == 0) return true;
   }
-
-  // Connect to a public address (this doesn't actually send data)
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(80);                     // Port 80 (HTTP)
-  inet_pton(AF_INET, "8.8.8.8", &addr.sin_addr); // Google's DNS
-
-  if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
-    perror("Connect failed");
-    close(sock);
-    exit(EXIT_FAILURE);
-  }
-
-  // Get the local IP address
-  if (getsockname(sock, (struct sockaddr *)&addr, &addr_len) == -1) {
-    perror("getsockname failed");
-    close(sock);
-    exit(EXIT_FAILURE);
-  }
-
-  strncpy(self_ip, inet_ntoa(addr.sin_addr), size);
-
-  // Cleanup
-  close(sock);
+  return false;
 }
 
-void *connect_retry_thread(void *arg) {
-  // get retry args
-  ConnectionRetryConfig* retry_confg = (ConnectionRetryConfig*) arg;
-  const Config *config = retry_confg->config;
-  int node_index = retry_confg->node_index;
+/* Compares in time independent of where the strings differ, so the key can't be guessed byte by byte. */
+static bool keys_equal(const char *given, const char *secret) {
+  size_t lg = strlen(given), ls = strlen(secret);
+  unsigned diff = lg != ls;
+  for (size_t i = 0; i < ls; i++) diff |= (unsigned char)(i < lg ? given[i] : 0) ^ (unsigned char)secret[i];
+  return diff == 0;
+}
 
-  // initialize retry vars
-  int retry_count = 0;
-  int sock = -1;
-  int backoff_time = BASE_BACKOFF_TIME;
-  struct sockaddr_in peer_addr;
+bool peer_auth_ok(const char *ip, const char *key) {
+  if (cfg->cluster_key[0]) return key && keys_equal(key, cfg->cluster_key);
+  return is_node_ip(ip);
+}
 
-  memset(&peer_addr, 0, sizeof(peer_addr));
-  peer_addr.sin_family = AF_INET;
-  peer_addr.sin_port = htons(config->port);
+/* Caller holds p->lock. */
+static void mark_down(Peer *p, const char *why) {
+  if (p->fd >= 0) close(p->fd);
+  p->fd = -1;
+  if (p->state != PEER_DOWN) log_message("Lost connection to peer %s: %s\n", p->addr.addr, why);
+  p->state = PEER_DOWN;
+  pthread_cond_signal(&p->wake); /* its thread reconnects */
+}
 
-  // Attempt to connect with exponential backoff
-  while (retry_count < MAX_RETRIES) {
-    if (inet_pton(AF_INET, config->node_ips[node_index], &peer_addr.sin_addr) <= 0) {
-      log_message("Invalid IP address for node %s\n", config->node_ips[node_index]);
-      return NULL;
-    }
+bool peer_request(Peer *p, const char *line, bool require_up) {
+  char reply[MAX_LINE_LEN + 1];
+  bool ok = false;
 
-    sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
-      perror("Socket creation failed");
-      return NULL;
-    }
-
-    log_message(
-      "Attempting to connect to %s (attempt %d/%d)...\n", 
-      config->node_ips[node_index], 
-      retry_count + 1, 
-      MAX_RETRIES
-    );
-
-    if (connect(sock, (struct sockaddr *)&peer_addr, sizeof(peer_addr)) == 0) {
-
-      log_message("Connected to peer: %s\n", config->node_ips[node_index]);
-
-      // Lock the shared resources before modifying them
-      pthread_mutex_lock(&connection_mutex);
-      peer_sockets[node_index] = sock; // Store socket fd
-      peer_socket_connections[node_index].peer_socket_fd = sock;
-      strcpy(peer_socket_connections[node_index].peer_ip_addr,
-             config->node_ips[node_index]);
-      pthread_mutex_unlock(&connection_mutex); // Unlock after modifying
-
-      return NULL;
+  pthread_mutex_lock(&p->lock);
+  if (p->fd < 0 || (require_up && p->state != PEER_UP)) {
+    pthread_mutex_unlock(&p->lock);
+    return false;
+  }
+  if (!send_all(p->fd, line, strlen(line))) {
+    mark_down(p, "send failed");
+  } else {
+    int rc = read_line(&p->reader, reply, sizeof(reply));
+    if (rc == LINE_OK && strcmp(reply, "OK") == 0) {
+      ok = true;
+    } else if (rc == LINE_OK) {
+      log_message("Peer %s replied: %s\n", p->addr.addr, reply);
+      mark_down(p, "unexpected reply");
     } else {
-      log_message(
-        "Failed to connect to peer: %s (attempt %d/%d)\n",
-        config->node_ips[node_index], 
-        retry_count + 1, 
-        MAX_RETRIES
-      );
-      close(sock);
-      retry_count++;
-      sleep(backoff_time); // Exponential backoff
-      backoff_time *= 2;   // Double the backoff time
+      mark_down(p, rc == LINE_EOF ? "connection closed" : "no reply in time");
     }
   }
+  pthread_mutex_unlock(&p->lock);
+  return ok;
+}
 
-  log_message("Exceeded maximum retries for peer: %s\n", config->node_ips[node_index]);
+/* Connects, reads the welcome banner and identifies as a peer. Returns the socket or -1.
+ * Uses p->reader without the lock: nobody else touches it while the peer is down. */
+static int dial(Peer *p, char *why, size_t why_len) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    snprintf(why, why_len, "socket: %s", strerror(errno));
+    return -1;
+  }
+  set_io_timeout(fd, PEER_TIMEOUT_S);
+  set_nodelay(fd);
+
+  if (cfg->self >= 0) {
+    /* send from our own configured address, which is how peers recognise us without a cluster_key;
+       if the address isn't on this machine, bind fails and the kernel picks one */
+    struct sockaddr_in local = {.sin_family = AF_INET, .sin_port = 0};
+    inet_pton(AF_INET, cfg->nodes[cfg->self].ip, &local.sin_addr);
+    (void)bind(fd, (struct sockaddr *)&local, sizeof(local));
+  }
+
+  struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(p->addr.port)};
+  inet_pton(AF_INET, p->addr.ip, &addr.sin_addr);
+  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    snprintf(why, why_len, "%s", strerror(errno));
+    close(fd);
+    return -1;
+  }
+
+  line_reader_init(&p->reader, fd);
+  char line[MAX_LINE_LEN + 1];
+  char hello[MAX_SECRET_LEN + 16] = "PEER\r\n";
+  if (cfg->cluster_key[0]) snprintf(hello, sizeof(hello), "PEER %s\r\n", cfg->cluster_key);
+
+  if (read_line(&p->reader, line, sizeof(line)) != LINE_OK) { /* the banner */
+    snprintf(why, why_len, "no welcome banner");
+  } else if (!send_str(fd, hello) || read_line(&p->reader, line, sizeof(line)) != LINE_OK) {
+    snprintf(why, why_len, "handshake failed");
+  } else if (strcmp(line, "OK") != 0) {
+    snprintf(why, why_len, "refused: %.100s", line);
+  } else {
+    return fd;
+  }
+  close(fd);
+  return -1;
+}
+
+static void wait_ms(Peer *p, long ms) {
+  struct timespec deadline;
+  clock_gettime(CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += ms / 1000;
+  deadline.tv_nsec += (ms % 1000) * 1000000L;
+  if (deadline.tv_nsec >= 1000000000L) {
+    deadline.tv_sec++;
+    deadline.tv_nsec -= 1000000000L;
+  }
+  pthread_mutex_lock(&p->lock);
+  if (!atomic_load(&server_stopping)) pthread_cond_timedwait(&p->wake, &p->lock, &deadline);
+  pthread_mutex_unlock(&p->lock);
+}
+
+typedef struct {
+  int backoff_s;
+  int attempts;
+  unsigned seed;
+} Backoff;
+
+static void back_off(Peer *p, Backoff *b, const char *why) {
+  b->attempts++;
+  /* 0.5x to 1.5x the backoff, so nodes that restarted together don't retry in lockstep */
+  long delay_ms = b->backoff_s * 500L + (long)(rand_r(&b->seed) % (unsigned)(b->backoff_s * 1000));
+  if (b->backoff_s < MAX_BACKOFF_S || b->attempts % 10 == 0) {
+    log_message("Cannot reach peer %s (%s); retrying in %.1f s\n", p->addr.addr, why, delay_ms / 1000.0);
+  }
+  wait_ms(p, delay_ms);
+  b->backoff_s = b->backoff_s * 2 > MAX_BACKOFF_S ? MAX_BACKOFF_S : b->backoff_s * 2;
+}
+
+/* One per peer, for the life of the server: (re)connects with backoff, sends the writes the peer
+ * hasn't acknowledged, and notices when the connection dies. */
+static void *peer_thread(void *arg) {
+  Peer *p = arg;
+  Backoff b = {.backoff_s = 1, .attempts = 0, .seed = (unsigned)time(NULL) ^ (unsigned)(p - peers) * 2654435761u};
+
+  while (!atomic_load(&server_stopping)) {
+    pthread_mutex_lock(&p->lock);
+    bool connected = p->fd >= 0;
+    pthread_mutex_unlock(&p->lock);
+
+    if (!connected) {
+      char why[160];
+      int fd = dial(p, why, sizeof(why));
+      if (fd < 0) {
+        back_off(p, &b, why);
+        continue;
+      }
+      pthread_mutex_lock(&p->lock);
+      p->fd = fd;
+      p->state = PEER_CATCHING_UP;
+      pthread_mutex_unlock(&p->lock);
+      log_message("Connected to peer %s\n", p->addr.addr);
+    }
+
+    /* Resend everything the peer hasn't acknowledged (writes made while it was down, or that a client
+     * thread failed to deliver). Only once that's done do client threads replicate to it directly. */
+    bool caught_up = sync_send_pending(p);
+
+    pthread_mutex_lock(&p->lock);
+    if (caught_up && p->state == PEER_CATCHING_UP) {
+      p->state = PEER_UP;
+      b.backoff_s = 1;
+      b.attempts = 0;
+      log_message("Peer %s is up\n", p->addr.addr);
+    }
+    if (p->fd >= 0) {
+      /* A peer only ever replies to requests, so anything readable now means it closed the
+       * connection (or broke the protocol). */
+      char c;
+      ssize_t n = recv(p->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+      if (n == 0) mark_down(p, "connection closed");
+      else if (n > 0 || line_reader_has_data(&p->reader)) mark_down(p, "unexpected data");
+      else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) mark_down(p, strerror(errno));
+    }
+    connected = p->fd >= 0;
+    pthread_mutex_unlock(&p->lock);
+
+    if (connected) wait_ms(p, CHECK_INTERVAL_MS);
+    else if (!caught_up) back_off(p, &b, "lost the connection while catching up");
+  }
+
+  pthread_mutex_lock(&p->lock);
+  if (p->fd >= 0) close(p->fd);
+  p->fd = -1;
+  p->state = PEER_DOWN;
+  pthread_mutex_unlock(&p->lock);
   return NULL;
 }
 
-void connect_to_peers_with_retry(const Config *config) {
-  char self_ip[INET_ADDRSTRLEN];
-  get_self_ip(self_ip, sizeof(self_ip));
-  log_message("Node IP: %s\n", self_ip);
-
-  pthread_t threads[MAX_NODES];
-  int node_indices[MAX_NODES];
-
-  // ConnectionRetryConfig* retry_config = (ConnectionRetryConfig*) malloc(sizeof(ConnectionRetryConfig));
-  // retry_config->config = config;
-
+bool peers_start(const Config *config) {
+  cfg = config;
+  num_peers = 0;
   for (int i = 0; i < config->num_nodes; i++) {
-    // Skip connection to self
-    if (strcmp(self_ip, config->node_ips[i]) == 0) {
-      log_message("Skipping self-connection for IP: %s\n", self_ip);
-      continue;
-    }
-
-    // Allocate a new retry_config for each thread
-    ConnectionRetryConfig *retry_config = (ConnectionRetryConfig*) malloc(sizeof(ConnectionRetryConfig));
-    retry_config->config = config;
-    // save current node index for retries
-    retry_config->node_index = i;
-
-    node_indices[i] = i;
-    if (pthread_create(&threads[i], NULL, connect_retry_thread, (void*) retry_config) != 0) {
-      log_message("Failed to create thread for peer %s\n", config->node_ips[i]);
-      continue;
-    }
-
-    // Detach the thread so that it can clean up automatically when finished
-    pthread_detach(threads[i]);
+    if (i == config->self) continue;
+    Peer *p = &peers[num_peers++];
+    p->addr = config->nodes[i];
+    pthread_mutex_init(&p->lock, NULL);
+    pthread_cond_init(&p->wake, NULL);
+    p->fd = -1;
+    p->state = PEER_DOWN;
   }
+  for (int i = 0; i < num_peers; i++) {
+    if (pthread_create(&peers[i].thread, NULL, peer_thread, &peers[i]) != 0) {
+      log_message("Failed to start the thread for peer %s\n", peers[i].addr.addr);
+      return false;
+    }
+    started[i] = true;
+  }
+  return true;
 }
 
-void connect_to_peers(const Config *config) {
-  char self_ip[INET_ADDRSTRLEN];
-  get_self_ip(self_ip, sizeof(self_ip));
-  log_message("Node IP: %s\n", self_ip);
-
-  for (int i = 0; i < config->num_nodes; i++) {
-    // Skip connection to self
-    if (strcmp(self_ip, config->node_ips[i]) == 0) {
-      log_message("Skipping self-connection for IP: %s\n", self_ip);
-      continue;
-    }
-
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
-      perror("Socket creation failed");
-      continue;
-    }
-
-    struct sockaddr_in peer_addr;
-    memset(&peer_addr, 0, sizeof(peer_addr));
-    peer_addr.sin_family = AF_INET;
-    peer_addr.sin_port = htons(config->port);
-
-    if (inet_pton(AF_INET, config->node_ips[i], &peer_addr.sin_addr) <= 0) {
-      perror("Invalid IP address");
-      close(sock);
-      continue;
-    }
-
-    log_message("Connectng to %s\n", config->node_ips[i]);
-    if (connect(sock, (struct sockaddr *)&peer_addr, sizeof(peer_addr)) == 0) {
-      log_message("Connected to peer: %s\n", config->node_ips[i]);
-      peer_sockets[i] = sock; // Save the socket fd
-      peer_socket_connections[i].peer_socket_fd = sock;
-      strcpy(peer_socket_connections[i].peer_ip_addr, config->node_ips[i]);
-    } else {
-      perror("Failed to connect to peer");
-      close(sock);
-    }
-  }
-}
-
-void cleanup_connections() {
-  for (int i = 0; i < MAX_NODES; i++) {
-    if (peer_sockets[i] > 0) {
-      close(peer_sockets[i]);
-      peer_sockets[i] = 0;
-    }
+void peers_stop(void) {
+  atomic_store(&server_stopping, true);
+  for (int i = 0; i < num_peers; i++) {
+    if (!started[i]) continue;
+    pthread_mutex_lock(&peers[i].lock);
+    pthread_cond_broadcast(&peers[i].wake);
+    pthread_mutex_unlock(&peers[i].lock);
+    pthread_join(peers[i].thread, NULL);
+    started[i] = false;
   }
 }

@@ -1,9 +1,7 @@
 #ifndef LOG_H
 #define LOG_H
 
-#include <stdarg.h>
-
-// Function to log messages with timestamp in the format [hh:mm:ss AM/PM]
-void log_message(const char* format, ...);
+/* Prints "[dd/mm/yyyy hh:mm:ss AM] message" to stdout. Safe to call from several threads at once. */
+void log_message(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 #endif // LOG_H

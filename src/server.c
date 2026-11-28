@@ -1,315 +1,292 @@
-#include "../include/command_handler.h"
-#include "../include/config.h"
-#include "../include/connect.h"
-#include "../include/log.h"
+#include "command_handler.h"
+#include "config.h"
+#include "connect.h"
+#include "database.h"
+#include "log.h"
+#include "net.h"
+
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <syslog.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
-#include <signal.h>
 
 #define CONFIG_FILE "server.conf"
-
-// #define PORT 8090
-#define BUFFER_SIZE 1024
 #define BACKLOG_QUEUE_SIZE 100
+#define SHUTDOWN_WAIT_S 10
+#define WELCOME "Welcome to kivi db\r\n"
 
-int server_fd;
+atomic_bool server_stopping = false;
+static int wake_pipe[2]; /* the signal thread writes here to wake main() */
+static Config config;
 
-// locks
-pthread_cond_t cond_var;
-pthread_mutex_t global_lock;
+/* Open client connections, so shutdown can wake their threads and wait for them. */
+static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t clients_done = PTHREAD_COND_INITIALIZER;
+static int *client_fds; /* -1 = free slot */
+static int client_slots;
+static int num_clients;
 
-typedef struct client_data {
-  int socket_fd;
-  struct sockaddr_in address;
-} Task;
+typedef struct {
+  int fd;
+  int slot;
+  char ip[INET_ADDRSTRLEN];
+} Client;
 
-int server_fd = -1;
-
-// task queue
-#define TASK_QUEUE_SIZE 100
-Task task_queue[TASK_QUEUE_SIZE];
-int front = 0;
-int rear = 0;
-int count = 0;
-
-bool is_empty() { return count == 0; }
-
-bool is_full() { return count == TASK_QUEUE_SIZE; }
-
-void enqueue(Task task) {
-  pthread_mutex_lock(&global_lock);
-
-  // wait till queue has space (if could also be used but not)
-  while (is_full()) {
-    pthread_cond_wait(&cond_var, &global_lock);
+/* Takes a slot for fd. Peers may use MAX_NODES slots beyond max_connections, so a flood of clients
+ * can't stop replication. Returns the slot, or -1 if full. */
+static int add_client(int fd, const char *ip) {
+  int limit = config.max_connections + (is_node_ip(ip) ? MAX_NODES : 0);
+  int slot = -1;
+  pthread_mutex_lock(&clients_lock);
+  if (num_clients < limit) {
+    for (int i = 0; i < client_slots; i++) {
+      if (client_fds[i] < 0) {
+        client_fds[i] = fd;
+        num_clients++;
+        slot = i;
+        break;
+      }
+    }
   }
-
-  // add task to queue
-  task_queue[rear] = task;
-  rear = (rear + 1) % TASK_QUEUE_SIZE;
-  count++;
-
-  // signal worker threads that a new task has been added
-  pthread_cond_signal(&cond_var);
-  pthread_mutex_unlock(&global_lock);
+  pthread_mutex_unlock(&clients_lock);
+  return slot;
 }
 
-// Dequeue a task
-Task dequeue() {
-  pthread_mutex_lock(&global_lock);
-
-  // check if queue is empty (wait for task to be available)
-  while (is_empty()) {
-    pthread_cond_wait(&cond_var, &global_lock);
-  }
-
-  // get task from the queue
-  Task task = task_queue[front];
-  front = (front + 1) % TASK_QUEUE_SIZE;
-  count--;
-
-  // signal that there is space in the queue
-  pthread_cond_signal(&cond_var);
-  pthread_mutex_unlock(&global_lock);
-  return task;
+/* Called before close(fd), so shutdown never touches an fd number that has been reused. */
+static void remove_client(int slot) {
+  pthread_mutex_lock(&clients_lock);
+  client_fds[slot] = -1;
+  num_clients--;
+  pthread_cond_broadcast(&clients_done);
+  pthread_mutex_unlock(&clients_lock);
 }
 
-// worker thread to handle connected clients
-void *worker(void *args) {
+// worker thread to handle one connected client (or peer)
+static void *worker(void *args) {
+  Client *client = args;
+  Session session = {.is_peer = false};
+  snprintf(session.client_ip, sizeof(session.client_ip), "%s", client->ip);
 
-  // while (true) {
+  LineReader reader;
+  char line[MAX_LINE_LEN + 1];
+  Reply reply;
+  line_reader_init(&reader, client->fd);
 
-  // Task client = dequeue();
-  Task *client = (Task *)args;
+  if (send_str(client->fd, WELCOME)) {
+    for (;;) {
+      int rc = read_line(&reader, line, sizeof(line));
+      if (rc == LINE_EOF || rc == LINE_ERROR) break;
+      if (rc == LINE_TOO_LONG) {
+        if (!send_str(client->fd, "Error: Line too long.\r\n")) break;
+        continue;
+      }
+      if (line[strspn(line, " \t")] == '\0') continue; /* blank line (e.g. Enter in telnet) */
 
-  int new_socket = client->socket_fd;
-  // int new_socket = client.socket_fd;
-
-  char buffer[BUFFER_SIZE] = {0};
-
-  log_message("Worker assigned to socket %d\n", new_socket);
-  char welcome_response[] = "Welcome to kivi db\r\n";
-
-  // sending welcome response
-  send(new_socket, welcome_response, strlen(welcome_response), 0);
-
-  const char *request = "hello\r\n";
-  const char *response = "world\r\n";
-
-  while (1) {
-    // clear buffer
-    memset(buffer, 0, sizeof(buffer));
-
-    // read client data
-    int bytes_read = read(new_socket, buffer, BUFFER_SIZE);
-    // close connection on nothing received
-    log_message("bytes read: %d\n", bytes_read);
-    if (bytes_read <= 0) {
-      log_message("Client disconnected...\n");
-      break;
-    }
-
-    buffer[bytes_read] = '\0';
-
-    log_message("recv from client: %s\n", buffer);
-    int len = strlen(buffer);
-    log_message("rev length: %ld\n", strlen(buffer));
-    log_message("last chars: %d %d\n", buffer[bytes_read - 1],
-           buffer[bytes_read - 2]);
-
-    CommandResponse command_response = parse_command(buffer);
-
-    // handle success insert
-    if (command_response.success) {
-
-      log_message("\nKey-value pair set..\n");
-      send(new_socket, command_response.data, strlen(command_response.data), 0);
-    }
-
-    // handle exit command
-    if (command_response.exit) {
-      log_message("\nClient exit request..\n");
-      const char exit_response[4] = "bye\n";
-      send(new_socket, command_response.error, strlen(command_response.error),
-           0);
-      break;
-    }
-
-    // handle invalid command
-    if (!command_response.exit && !command_response.success) {
-      log_message("Invalid command...\n");
-      send(new_socket, command_response.error, sizeof(command_response.error),
-           0);
+      handle_command(&session, line, &reply);
+      if (!send_str(client->fd, reply.text) || reply.close) break;
     }
   }
 
-  // closing client connection in loop`
-  close(new_socket);
-  log_message("connection closed in loop\n");
-  // }
-
+  log_message("%s %s disconnected\n", session.is_peer ? "Peer" : "Client", client->ip);
+  remove_client(client->slot);
+  close(client->fd);
+  free(client);
   return NULL;
 }
 
-void handle_sigint(int sig) {
-  log_message("\nShutting down the server gracefully...\n");
+/* SIGINT/SIGTERM are blocked in every thread and taken here with sigwait(), so no signal handler
+ * runs at all (a handler may only call async-signal-safe functions, and the old one called printf,
+ * sqlite3_close and exit). The first signal asks main() to shut down; a second one forces an exit. */
+static void *signal_thread(void *arg) {
+  const sigset_t *set = arg;
+  int sig, count = 0;
+  while (sigwait(set, &sig) == 0) {
+    if (++count > 1) {
+      log_message("Second signal: exiting immediately\n");
+      _exit(1);
+    }
+    log_message("Received %s\n", sig == SIGINT ? "SIGINT" : "SIGTERM");
+    if (write(wake_pipe[1], "x", 1) != 1) _exit(1); /* can't happen: the pipe is empty */
+  }
+  return NULL;
+}
 
-  // Close the server socket
-  if (server_fd > 0) {
-    close(server_fd);
-    log_message("Server socket closed.\n");
+static void reject(int fd, const char *msg) {
+  (void)send(fd, msg, strlen(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
+  close(fd);
+}
+
+static void accept_one(int server_fd, const pthread_attr_t *attr) {
+  struct sockaddr_in address;
+  socklen_t addrlen = sizeof(address);
+  int fd = accept(server_fd, (struct sockaddr *)&address, &addrlen);
+  if (fd >= 0) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK); /* BSDs inherit it from server_fd */
+  if (fd < 0) {
+    if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EWOULDBLOCK) return;
+    log_message("accept failed: %s\n", strerror(errno));
+    if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+      struct timespec pause = {.tv_sec = 0, .tv_nsec = 100 * 1000000L}; /* let connections close */
+      nanosleep(&pause, NULL);
+    }
+    return;
   }
 
-  // Perform any additional cleanup here
-  // e.g., closing logs, releasing resources
+  char ip[INET_ADDRSTRLEN];
+  inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip));
+  int slot = add_client(fd, ip);
+  if (slot < 0) {
+    log_message("Refused %s: too many connections\n", ip);
+    reject(fd, "Error: Too many connections.\r\n");
+    return;
+  }
+  set_nodelay(fd);
 
-  // destroy locks
-  pthread_cond_destroy(&cond_var);
-  pthread_mutex_destroy(&global_lock);
+  Client *client = malloc(sizeof(Client));
+  pthread_t thread;
+  if (client) {
+    client->fd = fd;
+    client->slot = slot;
+    snprintf(client->ip, sizeof(client->ip), "%s", ip);
+    if (pthread_create(&thread, attr, worker, client) == 0) {
+      log_message("New connection from %s\n", ip);
+      return;
+    }
+    free(client);
+  }
+  log_message("Could not start a thread for %s\n", ip);
+  remove_client(slot);
+  reject(fd, "Error: Internal error.\r\n");
+}
 
-  close_database();
+/* Wakes every connection thread and waits for them to finish. */
+static bool close_clients(void) {
+  struct timespec deadline;
+  clock_gettime(CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += SHUTDOWN_WAIT_S;
 
-  // Cleanup connections on exit
-  cleanup_connections();
-  log_message("Server shutting down...\n");
-
-  // Close syslog connection
-  closelog();
-
-  exit(0); // Exit the program
+  pthread_mutex_lock(&clients_lock);
+  for (int i = 0; i < client_slots; i++) {
+    if (client_fds[i] >= 0) shutdown(client_fds[i], SHUT_RDWR); /* their read_line returns EOF */
+  }
+  while (num_clients > 0) {
+    if (pthread_cond_timedwait(&clients_done, &clients_lock, &deadline) == ETIMEDOUT) break;
+  }
+  int left = num_clients;
+  pthread_mutex_unlock(&clients_lock);
+  if (left > 0) log_message("%d connections did not finish in %d s\n", left, SHUTDOWN_WAIT_S);
+  return left == 0;
 }
 
 int main(int argc, char const *argv[]) {
+  setvbuf(stdout, NULL, _IOLBF, 0); /* one write per log line, even when stdout is a file */
+  tzset();
 
-  // Register signal handler for SIGINT
-  signal(SIGINT, handle_sigint);
+  if (argc > 2) {
+    fprintf(stderr, "usage: %s [config file]   (default: %s)\n", argv[0], CONFIG_FILE);
+    return 1;
+  }
+  if (!read_config(argc == 2 ? argv[1] : CONFIG_FILE, &config)) return 1;
 
-  // if (argc != 3) {
-  //   log_message("usage: ./server <port> <max_connections>\n");
-  //   exit(1);
-  // }
-  Config config = read_config(CONFIG_FILE);
+  /* SIGPIPE would kill the process when a peer or client disconnects mid-send; errors come back
+   * from send() instead. SIGINT/SIGTERM are blocked before any thread starts (threads inherit the
+   * mask) and handled by signal_thread. */
+  signal(SIGPIPE, SIG_IGN);
+  static sigset_t stop_signals;
+  sigemptyset(&stop_signals);
+  sigaddset(&stop_signals, SIGINT);
+  sigaddset(&stop_signals, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
+  pthread_t sig_thread;
+  if (pipe(wake_pipe) != 0 || pthread_create(&sig_thread, NULL, signal_thread, &stop_signals) != 0) {
+    perror("signal setup failed");
+    return 1;
+  }
+  pthread_detach(sig_thread);
 
-  // Open syslog connection
-  openlog("my_program", LOG_PID | LOG_CONS, LOG_USER);
-
-  // int port = atoi(argv[1]);
-  int port = config.port;
-  // int thread_pool_size = atoi(argv[2]);
-
-  // init db
-  if (initialize_database() != 0) {
+  if (initialize_database(&config) != 0) {
     fprintf(stderr, "Failed to initialize database.\n");
-    exit(1);
+    return 1;
   }
 
-  // create threads
-  // pthread_t worker_threads[thread_pool_size];
+  client_slots = config.max_connections + MAX_NODES;
+  client_fds = malloc(sizeof(int) * (size_t)client_slots);
+  if (!client_fds) {
+    fprintf(stderr, "Out of memory\n");
+    return 1;
+  }
+  for (int i = 0; i < client_slots; i++) client_fds[i] = -1;
 
-  // for (int i = 0; i < thread_pool_size; i++) {
-  //   if (pthread_create(worker_threads + i, NULL, worker, NULL)) {
-  //     perror("thread pool creation error");
-  //     exit(2);
-  //   }
-  // }
-
-  // initialize locks
-  pthread_cond_init(&cond_var, NULL);
-  pthread_mutex_init(&global_lock, NULL);
-
-  // create fds and socket addr
-  int new_socket;
-  struct sockaddr_in address;
-
-  int addrlen = sizeof(address);
-
-  // create socket
-  if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == 0) {
+  int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (server_fd < 0) {
     perror("socket failed");
-    exit(1);
+    return 1;
   }
-
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = INADDR_ANY;
-  address.sin_port = htons(port);
-  // socket reuse
   int opt = 1;
   if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-    perror("Rerused faield\n");
-    exit(1);
+    perror("setsockopt(SO_REUSEADDR) failed");
+    return 1;
   }
-
-  // binding socket to a port (8080)
+  struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(config.listen_port)};
+  address.sin_addr.s_addr = htonl(INADDR_ANY);
   if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
     perror("bind failed");
-    close(server_fd);
-    exit(1);
+    return 1;
   }
-
+  /* non-blocking, so accept() can't hang if a connection is reset between poll() and accept() */
+  fcntl(server_fd, F_SETFL, fcntl(server_fd, F_GETFL) | O_NONBLOCK);
   if (listen(server_fd, BACKLOG_QUEUE_SIZE) < 0) {
     perror("listen failed");
-    close(server_fd);
-    exit(1);
+    return 1;
   }
 
-  log_message("server listening on port %d\n", port);
-  log_message("server listening on port %d\n", port);
-
-  // connect to peer nodes on server startup
-  // connect_to_peers(&config);
-  connect_to_peers_with_retry(&config);
-
-  int count = 0;
-
-  // accepting connections
-  while (1) {
-
-    Task *client = malloc(sizeof(Task));
-
-    // accept client and setup connection
-    if ((client->socket_fd =
-             accept(server_fd, (struct sockaddr *)&client->address,
-                    (socklen_t *)&addrlen)) < 0) {
-      perror("accept failed");
-      close(server_fd);
-      exit(1);
+  if (config.self >= 0) {
+    log_message("Node %s listening on port %d\n", config.nodes[config.self].addr, config.listen_port);
+  } else {
+    log_message("Listening on port %d\n", config.listen_port);
+    if (config.num_nodes > 0) {
+      log_message("This machine is not in nodes=; it will replicate to all %d nodes\n", config.num_nodes);
     }
-    log_message("new incoming client\n");
-
-    // enqueue task to queue so that threads can pickup
-    // enqueue(client);
-
-    // create a new thread to handle client connection
-    pthread_t client_thread;
-    if (pthread_create(&client_thread, NULL, &worker, (void *)client) != 0) {
-      perror("thread creation failed\n");
-      free(client);
-      close(server_fd);
-      exit(1);
-    }
-
-    // detach thread so that it cleans up itself
-    pthread_detach(client_thread);
   }
 
-  // destroy locks
-  pthread_cond_destroy(&cond_var);
-  pthread_mutex_destroy(&global_lock);
+  if (!peers_start(&config)) {
+    peers_stop();
+    close_database();
+    return 1;
+  }
 
-  close_database();
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
-  // Cleanup connections on exit
-  cleanup_connections();
-  log_message("Server shutting down...\n");
+  struct pollfd fds[2] = {{.fd = server_fd, .events = POLLIN}, {.fd = wake_pipe[0], .events = POLLIN}};
+  for (;;) {
+    if (poll(fds, 2, -1) < 0) {
+      if (errno != EINTR) log_message("poll failed: %s\n", strerror(errno));
+      continue;
+    }
+    if (fds[1].revents) break; /* shutdown requested */
+    if (fds[0].revents & POLLIN) accept_one(server_fd, &attr);
+  }
 
-  // Close syslog connection
-  closelog();
-
+  log_message("Shutting down the server gracefully...\n");
+  close(server_fd);
+  atomic_store(&server_stopping, true);
+  bool clients_closed = close_clients();
+  peers_stop();
+  pthread_attr_destroy(&attr);
+  if (clients_closed) {
+    close_database();
+    free(client_fds);
+  } /* else a thread may still be using them; SQLite's journal keeps the file consistent anyway */
+  log_message("Server stopped.\n");
   return 0;
 }

@@ -23,8 +23,8 @@ def segregate_commands(input_file):
     print("3. delete_commands.csv")
     print("4. update_commands.csv")
 
-# Input file path
-input_file = 'results_50_closed.csv'
-
-# Call the function to segregate commands
-segregate_commands(input_file)
+# Input file path: first argument, default results.csv (the load test's default output)
+if __name__ == "__main__":
+    import sys
+    input_file = sys.argv[1] if len(sys.argv) > 1 else 'results.csv'
+    segregate_commands(input_file)

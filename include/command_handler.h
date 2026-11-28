@@ -1,30 +1,24 @@
-#ifndef COMMAND_PARSER_H
-#define COMMAND_PARSER_H
+#ifndef COMMAND_HANDLER_H
+#define COMMAND_HANDLER_H
 
+#include "database.h"
+#include <arpa/inet.h>
 #include <stdbool.h>
 
-#define MAX_RESPONSE_SIZE 1024
+#define MAX_REPLY_LEN (MAX_VALUE_LEN + 64)
 
-// Struct for parser output
+/* Per-connection state. */
 typedef struct {
-    bool success;             // Indicates if the command was successfully executed
-    char data[MAX_RESPONSE_SIZE]; // The response to be sent back
-    char error[MAX_RESPONSE_SIZE];    // Error message (if any)
-    bool exit; // to indicate client exit
-} CommandResponse;
+  char client_ip[INET_ADDRSTRLEN];
+  bool is_peer; /* passed the PEER handshake: may send SYNC_* */
+} Session;
 
-CommandResponse parse_command(const char* input);
+typedef struct {
+  char text[MAX_REPLY_LEN]; /* always ends in \r\n */
+  bool close;               /* close the connection after sending it */
+} Reply;
 
-int initialize_database();
-void close_database();
+/* Runs one request line (without its \r\n). The line is modified. */
+void handle_command(Session *session, char *line, Reply *reply);
 
-//declare handler for commands
-CommandResponse handle_set(const char *key, const char *value);
-CommandResponse handle_sync_set(const char *key, const char *value);
-CommandResponse handle_update(const char *key, const char *value);
-CommandResponse handle_sync_update(const char *key, const char *value);
-CommandResponse handle_get(const char *key);
-CommandResponse handle_delete(const char *key);
-CommandResponse handle_sync_delete(const char *key);
-
-#endif // END COMMAND PARSER
+#endif // COMMAND_HANDLER_H

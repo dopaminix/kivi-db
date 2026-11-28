@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SQLite headers
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Build (warnings are errors)
+        run: make EXTRA_CFLAGS=-Werror
+      - name: Integration tests
+        run: make test
+      - name: Tests under AddressSanitizer + UBSan
+        run: make test-asan
+      - name: Tests under ThreadSanitizer
+        run: |
+          # TSan needs fewer ASLR bits than recent Ubuntu kernels use
+          sudo sysctl vm.mmap_rnd_bits=28
+          make test-tsan
