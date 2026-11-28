@@ -5,3 +5,9 @@ obj/
 # editor files
 .vscode/
 .venv/
+
+# OS files
+.DS_Store
+
+# runtime database, created by the server on first run
+kivi.db

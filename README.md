@@ -37,7 +37,7 @@ Refer to [protocol.md](./docs/protocol.md) for detailed responses and error hand
 ## **How to Run**  
 1. **Clone the repository:**  
    ```
-   git clone https://github.com/mAasim1026/kivi-db.git
+   git clone https://github.com/dopaminix/kivi-db.git
    cd kivi-db
    ```
 2. **Build the project:**  
